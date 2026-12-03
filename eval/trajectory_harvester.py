@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -36,19 +37,31 @@ TRAJECTORY_DIR.mkdir(parents=True, exist_ok=True)
 DIVERSITY_SCHEDULE = [
     {
         "temperature": 0.6,
-        "strategy": "Surgical root-cause focus: Locate the exact failure line and apply a minimal, localized 1-3 line fix.",
+        "strategy": (
+            "Stage-1/2/3 direct fix: Localize culprit lines cleanly, reproduce in /tmp/repro.py "
+            "(FAIL -> PASS), apply minimal 1-5 line surgical edit, run targeted pytest, call submit_patch."
+        ),
     },
     {
         "temperature": 0.8,
-        "strategy": "Defensive invariant focus: Inspect caller arguments, trace invariants, and add robust input validation or fallback handling.",
+        "strategy": (
+            "Graph-guided invariant check: Use search_similar_code + get_code_neighbors to inspect "
+            "direct callers/callees, verify edge cases in /tmp/repro.py, run targeted pytest, call submit_patch."
+        ),
     },
     {
         "temperature": 0.95,
-        "strategy": "Graph-guided architectural exploration: Use get_code_neighbors and search_similar_code to inspect callers and related classes before modifying code.",
+        "strategy": (
+            "Guard-clause & failure-frame recovery: Inspect stack trace or edge-case callers, prefer "
+            "minimal guard clause or deletion over large rewrites, verify with targeted pytest, call submit_patch."
+        ),
     },
     {
         "temperature": 0.75,
-        "strategy": "Test-driven reproduction: Focus on the exact assertion that failed in the issue description and repair the return condition.",
+        "strategy": (
+            "Test-driven edge-case verification: Translate issue description into /tmp/repro.py assertions, "
+            "observe FAIL before editing and PASS after editing, run targeted pytest, call submit_patch."
+        ),
     },
 ]
 
@@ -60,18 +73,27 @@ def harvest_task_trajectories(
     model: str = "openai/google/gemma-4-E4B-it",
     api_base: str = "http://localhost:8080",
     api_key: str = "EMPTY",
-    max_turns: int = 8,
+    max_turns: int = 20,
     mock: bool = False,
+    system_prompt_path: str | Path | None = None,
+    enable_thinking: bool = True,
+    max_new_tokens: int = 4096,
+    direct_generator: DirectGemmaTransformersBackend | None = None,
+    early_stop_on_pass: bool = True,
 ) -> list[dict[str, Any]]:
     """Runs G candidate rollouts for a single task and scores their rewards."""
     all_tasks = load_all_tasks()
     if instance_id not in all_tasks:
         raise ValueError(f"Task {instance_id} not found in tasks.jsonl")
 
-    direct_gen = None
-    if backend == "direct" and not mock:
+    direct_gen = direct_generator
+    if backend == "direct" and not mock and direct_gen is None:
         raw_model = model.removeprefix("openai/")
-        direct_gen = DirectGemmaTransformersBackend(model_id=raw_model)
+        direct_gen = DirectGemmaTransformersBackend(
+            model_id=raw_model,
+            max_new_tokens=max_new_tokens,
+            enable_thinking=enable_thinking,
+        )
 
     task_data = all_tasks[instance_id]
     problem_statement = task_data.get("problem_statement", "")
@@ -99,26 +121,42 @@ def harvest_task_trajectories(
             max_turns=max_turns,
         )
 
-        agent_patch, loop_stats = run_agent_loop(
-            problem_statement=problem_statement,
-            tools=tools,
-            model=model,
-            api_base=api_base,
-            api_key=api_key,
-            max_turns=max_turns,
-            mock=mock,
-            direct_generator=direct_gen,
-            temperature=temp,
-            strategy_hint=strat,
-        )
+        prev_sys_prompt = os.environ.get("PATCHGRPO_SYSTEM_PROMPT_PATH")
+        if system_prompt_path is not None:
+            os.environ["PATCHGRPO_SYSTEM_PROMPT_PATH"] = str(Path(system_prompt_path).resolve())
+        try:
+            agent_patch, loop_stats = run_agent_loop(
+                problem_statement=problem_statement,
+                tools=tools,
+                model=model,
+                api_base=api_base,
+                api_key=api_key,
+                max_turns=max_turns,
+                mock=mock,
+                direct_generator=direct_gen,
+                temperature=temp,
+                strategy_hint=strat,
+                enable_thinking=enable_thinking,
+            )
+        finally:
+            if system_prompt_path is not None:
+                if prev_sys_prompt is None:
+                    os.environ.pop("PATCHGRPO_SYSTEM_PROMPT_PATH", None)
+                else:
+                    os.environ["PATCHGRPO_SYSTEM_PROMPT_PATH"] = prev_sys_prompt
 
-        # Grade patch against ground truth (includes unified compute_patchgrpo_reward)
+        # Grade patch against ground truth (includes unified compute_patchgrpo_reward + FAIL->PASS check)
         grade_res = grade_agent_patch(task_data, agent_patch, workdir, run_pytest=True)
         patch_size = grade_res.get("patch_size", 0)
         reward = float(grade_res.get("total_reward", compute_patchgrpo_reward(grade_res, task_data, agent_patch)))
 
-        # Cohort classification - strictly requires target localization and non-empty patch for "chosen"
-        if grade_res.get("pytest_resolved") and patch_size > 0 and grade_res.get("target_matched"):
+        # Cohort classification - strictly requires verified FAIL->PASS pytest, target localization, and non-empty patch for "chosen"
+        if (
+            grade_res.get("pytest_resolved")
+            and grade_res.get("fail_to_pass_verified", False)
+            and patch_size > 0
+            and grade_res.get("target_matched")
+        ):
             cohort = "chosen"
         elif grade_res.get("target_matched") and grade_res.get("syntax_valid") and patch_size > 0:
             cohort = "localized_unverified"
@@ -146,6 +184,12 @@ def harvest_task_trajectories(
         }
         rollouts.append(rollout_record)
         print(f" [*] Rollout {g_idx} Result: Cohort={cohort} | Reward={reward:.2f}")
+        if early_stop_on_pass and cohort == "chosen":
+            print(
+                f" [*] Early-stopping remaining rollouts for {instance_id}: "
+                f"verified FAIL->PASS achieved on rollout {g_idx}/{group_size}."
+            )
+            break
 
     # Compute Group Diversity Metrics for PatchGRPO
     rewards = [r["reward"] for r in rollouts]
@@ -186,7 +230,11 @@ if __name__ == "__main__":
     parser.add_argument("--model", type=str, default="openai/google/gemma-4-E4B-it")
     parser.add_argument("--api-base", type=str, default="http://localhost:8080")
     parser.add_argument("--api-key", type=str, default="EMPTY")
-    parser.add_argument("--max-turns", type=int, default=8, help="Maximum agent reasoning turns per rollout (default: 8)")
+    parser.add_argument("--max-turns", type=int, default=20, help="Maximum agent reasoning turns per rollout (default: 20)")
+    parser.add_argument("--system-prompt", type=str, default=None, help="Optional path to system prompt (e.g., eval/prompts/rft_3stage_system.md)")
+    parser.add_argument("--max-new-tokens", type=int, default=4096, help="Max new tokens per turn in direct mode (default: 4096)")
+    parser.add_argument("--no-thinking", action="store_true", help="Disable Gemma 4 thinking mode during rollouts")
+    parser.add_argument("--no-early-stop", action="store_true", help="Do not stop remaining rollouts early after a verified FAIL->PASS")
     parser.add_argument("--mock", action="store_true", help="Simulate rollouts without calling LLM")
     args = parser.parse_args()
 
@@ -199,4 +247,8 @@ if __name__ == "__main__":
         api_key=args.api_key,
         max_turns=args.max_turns,
         mock=args.mock,
+        system_prompt_path=args.system_prompt,
+        enable_thinking=(not args.no_thinking),
+        max_new_tokens=args.max_new_tokens,
+        early_stop_on_pass=(not args.no_early_stop),
     )

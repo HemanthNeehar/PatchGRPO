@@ -66,6 +66,7 @@ from scripts.colab_patchgrpo_pipeline import (
     format_gemma4_chat_prompt,
     format_gemma4_message_turn,
     is_compressed_tensors_checkpoint,
+    is_verified_fail_to_pass_record,
 )
 
 
@@ -807,6 +808,496 @@ def test_ensure_model_decompressed_warmup_hook():
     assert hook_fired is False
 
 
+def test_fail_to_pass_reward_gate_blocks_false_positives():
+    """Verifies Step 3 fix: FAIL->PASS gate blocks false positives in `evaluate_candidate_patch` & `grade_agent_patch`."""
+    import subprocess
+    from eval.run_task_e2e import grade_agent_patch
+
+    with tempfile.TemporaryDirectory(prefix="unit_f2p_") as tmp:
+        tmp_root = Path(tmp)
+        repo_dir = tmp_root / "repo"
+        repo_dir.mkdir()
+        (repo_dir / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        (repo_dir / "helper.py").write_text("def id_fn(x):\n    return x\n", encoding="utf-8")
+        (repo_dir / "test_calc.py").write_text(
+            "from calc import add\ndef test_smoke():\n    assert add(0, 0) == 0\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo_dir, check=True, capture_output=True)
+
+        # 1. evaluate_candidate_patch with require_fail_to_pass=True MUST reject a command that already passes at HEAD
+        noop_helper_patch = (
+            "--- a/helper.py\n"
+            "+++ b/helper.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def id_fn(x):\n"
+            "-    return x\n"
+            "+    return x  # harmless comment\n"
+        )
+        r_false_pos, m_false_pos = DeterministicRewardEngine.evaluate_candidate_patch(
+            workspace_dir=repo_dir,
+            patch_str=noop_helper_patch,
+            target_files=["calc.py"],
+            test_cmd=[sys.executable, "-c", "from calc import add; assert add(0, 0) == 0"],
+            instance_id="f2p_toy",
+            require_fail_to_pass=True,
+        )
+        assert m_false_pos["fail_to_pass_verified"] is False
+        assert m_false_pos["pytest_resolved"] is False
+        assert m_false_pos["baseline_pytest_returncode"] == 0
+        assert r_false_pos < 5.0
+
+        # 2. evaluate_candidate_patch with require_fail_to_pass=True MUST accept a genuine fix (HEAD fails, patch passes)
+        real_fix_patch = (
+            "--- a/calc.py\n"
+            "+++ b/calc.py\n"
+            "@@ -1,2 +1,2 @@\n"
+            " def add(a, b):\n"
+            "-    return a - b\n"
+            "+    return a + b\n"
+        )
+        r_true, m_true = DeterministicRewardEngine.evaluate_candidate_patch(
+            workspace_dir=repo_dir,
+            patch_str=real_fix_patch,
+            target_files=["calc.py"],
+            test_cmd=[sys.executable, "-c", "from calc import add; assert add(2, 3) == 5"],
+            instance_id="f2p_toy",
+            require_fail_to_pass=True,
+        )
+        assert m_true["fail_to_pass_verified"] is True
+        assert m_true["baseline_pytest_returncode"] != 0
+        assert m_true["pytest_resolved"] is True
+        assert r_true == 5.0
+
+        # 3. Verify `grade_agent_patch` checks test_patch application AND baseline HEAD FAIL -> PASS
+        (repo_dir / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+        hidden_test_patch = (
+            "diff --git a/test_calc.py b/test_calc.py\n"
+            "--- a/test_calc.py\n"
+            "+++ b/test_calc.py\n"
+            "@@ -1,3 +1,5 @@\n"
+            " from calc import add\n"
+            " def test_smoke():\n"
+            "     assert add(0, 0) == 0\n"
+            "+def test_regression():\n"
+            "+    assert add(2, 3) == 5\n"
+        )
+        task_obj = {
+            "instance_id": "f2p_toy",
+            "patch": real_fix_patch,
+            "test_patch": hidden_test_patch,
+        }
+
+        real_run = subprocess.run
+
+        def _fake_run_true_f2p(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "-m" in cmd and "pytest" in cmd:
+                cwd = Path(kwargs.get("cwd", repo_dir))
+                txt = (cwd / "calc.py").read_text(encoding="utf-8")
+                rc = 0 if "a + b" in txt else 1
+                return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
+            return real_run(cmd, *args, **kwargs)
+
+        orig_run = subprocess.run
+        try:
+            subprocess.run = _fake_run_true_f2p
+            g_ok = grade_agent_patch(task_obj, real_fix_patch, repo_dir, run_pytest=True)
+            assert g_ok["test_patch_applied"] is True
+            assert g_ok["baseline_pytest_returncode"] == 1
+            assert g_ok["fail_to_pass_verified"] is True
+            assert g_ok["pytest_resolved"] is True
+            assert g_ok["total_reward"] == 5.0
+
+            def _fake_run_always_pass(cmd, *args, **kwargs):
+                if isinstance(cmd, list) and "-m" in cmd and "pytest" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return real_run(cmd, *args, **kwargs)
+
+            subprocess.run = _fake_run_always_pass
+            g_fp = grade_agent_patch(task_obj, real_fix_patch, repo_dir, run_pytest=True)
+            assert g_fp["baseline_pytest_returncode"] == 0
+            assert g_fp["fail_to_pass_verified"] is False
+            assert g_fp["pytest_resolved"] is False
+            assert g_fp["total_reward"] < 5.0
+        finally:
+            subprocess.run = orig_run
+
+        # Unapplicable test_patch must set test_patch_applied=False and pytest_resolved=False
+        bad_task = dict(task_obj, test_patch="--- a/nonexistent_test.py\n+++ b/nonexistent_test.py\n@@ -1 +1 @@\n-foo\n+bar\n")
+        g_bad = grade_agent_patch(bad_task, real_fix_patch, repo_dir, run_pytest=True)
+        assert g_bad["test_patch_applied"] is False
+        assert g_bad["pytest_resolved"] is False
+
+
+def test_strict_rft_sft_skips_failures_and_enables_thinking():
+    """Verifies strict Rejection-Sampled SFT (`--rft-strict`), `enable_thinking=True` forwarding,
+    and stripping thought blocks before tool-call extraction:
+      - `is_verified_fail_to_pass_record` rejects unverified / failing / empty rollouts and accepts
+        only verified FAIL->PASS records.
+      - `compute_patchgrpo_loss(..., strict_rft_weights=[0.0, 0.0])` skips updates on all-fail groups.
+      - Single winning rollout (`strict_rft_weights=[1.0]`) produces finite SFT+KL loss and non-zero LoRA grads.
+      - `format_gemma4_chat_prompt(..., enable_thinking=True)` forwards `enable_thinking` when supported
+        and falls back cleanly on `TypeError`.
+      - `_extract_tool_calls` ignores `call:...{...}` mentioned inside `<|thought|>...<thought|>` blocks.
+    """
+    # 1. Verified FAIL->PASS gating helper
+    assert is_verified_fail_to_pass_record({
+        "patch": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a=1\n+a=2\n",
+        "grade": {"fail_to_pass_verified": True, "pytest_resolved": True, "syntax_valid": True, "target_matched": True, "patch_size": 40},
+    }) is True
+    assert is_verified_fail_to_pass_record({
+        "patch": "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a=1\n+a=2\n",
+        "grade": {"fail_to_pass_verified": False, "pytest_resolved": False, "syntax_valid": True, "target_matched": True, "patch_size": 40},
+    }) is False
+    assert is_verified_fail_to_pass_record({"patch": "", "grade": {"fail_to_pass_verified": True, "pytest_resolved": True, "patch_size": 0}}) is False
+
+    # 2. _extract_tool_calls ignores examples inside <|thought|>...<thought|>
+    dummy_backend = DirectGemmaTransformersBackend.__new__(DirectGemmaTransformersBackend)
+    sample_out = (
+        '<|thought|>Example call:edit_file{filepath: "wrong.py", old_string: "a", new_string: "b"}<thought|>\n'
+        '<|tool_call>call:read_file{filepath: "real.py", start_line: 1, end_line: 20}<tool_call|>'
+    )
+    parsed_tcs = DirectGemmaTransformersBackend._extract_tool_calls(dummy_backend, sample_out)
+    assert len(parsed_tcs) == 1 and parsed_tcs[0]["name"] == "read_file" and parsed_tcs[0]["arguments"]["filepath"] == "real.py"
+
+    # 3. enable_thinking forwarding + TypeError fallback
+    seen_flags = []
+
+    class ThinkingTok:
+        def apply_chat_template(self, messages, tools=None, tokenize=False, add_generation_prompt=False, enable_thinking=False):
+            seen_flags.append(enable_thinking)
+            return "<bos><|turn>user\nhi<turn|>\n<|turn>model\n"
+
+    class LegacyTok:
+        def apply_chat_template(self, messages, tools=None, tokenize=False, add_generation_prompt=False):
+            return "<bos><|turn>user\nhi<turn|>\n<|turn>model\n"
+
+    format_gemma4_chat_prompt(ThinkingTok(), [{"role": "user", "content": "hi"}], enable_thinking=True)
+    assert seen_flags == [True]
+    out_legacy = format_gemma4_chat_prompt(LegacyTok(), [{"role": "user", "content": "hi"}], enable_thinking=True)
+    assert "<|turn>user" in out_legacy
+
+    if torch is None or nn is None:
+        return
+
+    class ToyRftModel(nn.Module):
+        def __init__(self, vocab_size: int = 64, hidden_size: int = 16):
+            super().__init__()
+            self.embed = nn.Embedding(vocab_size, hidden_size)
+            self.embed.weight.requires_grad_(False)
+            self.base_proj = nn.Linear(hidden_size, vocab_size, bias=False)
+            self.base_proj.weight.requires_grad_(False)
+            self.lora_A = nn.Parameter(torch.randn(4, hidden_size) * 0.1)
+            self.lora_B = nn.Parameter(torch.randn(vocab_size, 4) * 0.1)
+            self._adapter_disabled = False
+
+        def get_input_embeddings(self):
+            return self.embed
+
+        @contextlib.contextmanager
+        def disable_adapter(self):
+            prev = self._adapter_disabled
+            self._adapter_disabled = True
+            try:
+                yield
+            finally:
+                self._adapter_disabled = prev
+
+        def forward(self, input_ids, logits_to_keep: int | None = None):
+            h = self.embed(input_ids)
+            if logits_to_keep is not None and logits_to_keep < h.shape[1]:
+                h = h[:, -logits_to_keep:, :]
+            logits = self.base_proj(h)
+            if not self._adapter_disabled:
+                logits = logits + (h @ self.lora_A.t()) @ self.lora_B.t()
+            return type("Out", (), {"logits": logits})()
+
+    class ToyCharTokenizer:
+        bos_token = "<bos>"
+        bos_token_id = 1
+        eos_token_id = 2
+
+        def apply_chat_template(self, messages, tools=None, tokenize=False, add_generation_prompt=False, enable_thinking=True):
+            parts = ["<bos>"]
+            for m in messages:
+                parts.append(format_gemma4_message_turn(m))
+            if add_generation_prompt:
+                parts.append("<|turn>model\n")
+            return "".join(parts)
+
+        def encode(self, text, add_special_tokens=True, truncation=False, max_length=None):
+            raw = [(ord(c) % 60) + 3 for c in text]
+            res = ([self.bos_token_id] + raw) if add_special_tokens else raw
+            return res[:max_length] if max_length is not None else res
+
+    torch.manual_seed(7)
+    model = ToyRftModel()
+    tok = ToyCharTokenizer()
+    cfg = PatchGRPOConfig(strict_rft=True, enable_thinking=True, kl_beta=0.04, logprob_chunk_size=16)
+
+    # All-fail strict group skips update
+    skip_loss, skip_stats = compute_patchgrpo_loss(
+        model, tok, "<bos><|turn>user\nhi<turn|>\n<|turn>model\n",
+        ["--- a/x.py\n+bad\n", "--- a/x.py\n+bad2\n"],
+        [1.0, 2.0], cfg, strict_rft_weights=[0.0, 0.0],
+    )
+    assert skip_stats["skipped_zero_var"] == 1.0 and skip_loss.item() == 0.0
+
+    # Single passing rollout triggers strict SFT + KL update with finite grads
+    model.zero_grad()
+    loss, stats = compute_patchgrpo_loss(
+        model, tok, "<bos><|turn>user\nhi<turn|>\n<|turn>model\n",
+        ["--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a=1\n+a=2\n"],
+        [5.0], cfg, call_backward=True, strict_rft_weights=[1.0],
+    )
+    assert stats["skipped_zero_var"] == 0.0
+    assert loss.item() > 0.0 and math.isfinite(loss.item())
+    assert model.lora_B.grad is not None and model.lora_B.grad.abs().sum().item() > 0.0
+    assert model.base_proj.weight.grad is None
+
+
+def test_multimodel_alias_resolution_and_packaging_models() -> None:
+    """Verify Kaggle 4-model aliases, E4B L4 defaults, and base-only packaging acceptance."""
+    from scripts.colab_patchgrpo_pipeline import (
+        KAGGLE_MODEL_ALIAS_TO_HF,
+        resolve_hf_model_id,
+    )
+    from scripts.package_submission import (
+        ALLOWED_COMPETITION_MODELS,
+        validate_submission,
+    )
+
+    assert ALLOWED_COMPETITION_MODELS == frozenset({
+        "gemma-4-31b-it-qat-w4a16-ct",
+        "gemma-4-12b-it-qat-w4a16-ct",
+        "gemma-4-e4b-it-qat-w4a16-ct",
+        "gemma-4-e2b-it-qat-w4a16-ct",
+    })
+    assert set(KAGGLE_MODEL_ALIAS_TO_HF.keys()) == set(ALLOWED_COMPETITION_MODELS)
+    assert resolve_hf_model_id("gemma-4-e4b-it-qat-w4a16-ct") == "google/gemma-4-E4B-it-qat-w4a16-ct"
+    assert resolve_hf_model_id("google/gemma-4-E4B-it-qat-w4a16-ct") == "google/gemma-4-E4B-it-qat-w4a16-ct"
+
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parent.parent
+    pure_base_dir = repo_root / "gemma-4-developer-agent" / "submissions" / "sub_pure_base"
+    pure_problems, pure_warnings, _ = validate_submission(pure_base_dir, allow_placeholder=False)
+    assert not pure_problems, f"sub_pure_base failed validation: {pure_problems}"
+    assert not pure_warnings, f"sub_pure_base should not emit placeholder warnings: {pure_warnings}"
+
+    e4b_dir = repo_root / "gemma-4-developer-agent" / "submissions" / "sub_e4b_rft"
+    e4b_problems, e4b_warnings, _ = validate_submission(e4b_dir, allow_placeholder=False)
+    assert not e4b_problems, f"sub_e4b_rft with real adapter should validate cleanly: {e4b_problems}"
+    assert not e4b_warnings
+
+    import shutil
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_e4b = Path(tmp_dir) / "sub_e4b_placeholder"
+        shutil.copytree(e4b_dir, tmp_e4b)
+        sample_adapter_dir = repo_root / "gemma-4-developer-agent" / "sample_submission" / "adapters" / "main_lora"
+        shutil.copy2(sample_adapter_dir / "adapter_config.json", tmp_e4b / "adapters" / "main_lora" / "adapter_config.json")
+        shutil.copy2(
+            sample_adapter_dir / "adapter_model.safetensors",
+            tmp_e4b / "adapters" / "main_lora" / "adapter_model.safetensors",
+        )
+        e4b_strict_problems, _, _ = validate_submission(tmp_e4b, allow_placeholder=False)
+        assert e4b_strict_problems
+        e4b_staged_problems, e4b_staged_warnings, _ = validate_submission(tmp_e4b, allow_placeholder=True)
+        assert not e4b_staged_problems, f"synthetic placeholder E4B staged failed: {e4b_staged_problems}"
+        assert e4b_staged_warnings, "synthetic placeholder E4B should emit warning"
+
+
+def test_distillation_harvester_shared_backend_early_stop_and_empty_rft_guard() -> None:
+    """Verify shared teacher reuse, early-stop on PASS, rft_3stage prompt default, and empty-RFT guard."""
+    import json
+    import os
+    import tempfile
+    from pathlib import Path
+
+    import eval.run_task_e2e as e2e
+    import eval.trajectory_harvester as th
+    import scripts.colab_patchgrpo_pipeline as pipe
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Shared direct_generator reuse + early_stop_on_pass=True stops on rollout 1
+    orig_load_all = th.load_all_tasks
+    orig_setup_ws = th.setup_task_workspace
+    orig_run_loop = th.run_agent_loop
+    orig_grade = th.grade_agent_patch
+    orig_backend_cls = th.DirectGemmaTransformersBackend
+    orig_load_qlora = pipe.load_qlora_gemma4_31b
+    loop_calls = []
+
+    class DummyDirectGen:
+        pass
+
+    class DummyTools:
+        patch_submitted = True
+
+        def __init__(self, **kwargs):
+            pass
+
+    def fail_if_reloaded(*args, **kwargs):
+        raise AssertionError("DirectGemmaTransformersBackend must NOT be instantiated when direct_generator is passed")
+
+    orig_ws_tools = th.WorkspaceTools
+    orig_traj_dir = th.TRAJECTORY_DIR
+    import types
+    import sys as _sys
+    orig_litellm = _sys.modules.get("litellm")
+    try:
+        with tempfile.TemporaryDirectory() as shared_tmp:
+            tmp_path = Path(shared_tmp)
+            th.TRAJECTORY_DIR = tmp_path / "harvested_demo"
+            th.TRAJECTORY_DIR.mkdir(parents=True, exist_ok=True)
+            th.load_all_tasks = lambda: {
+                "demo_1": {"instance_id": "demo_1", "repo": "demo/repo", "problem_statement": "Fix bug"}
+            }
+            th.setup_task_workspace = lambda instance_id, clean=True: Path(".")
+            th.WorkspaceTools = DummyTools
+            th.DirectGemmaTransformersBackend = fail_if_reloaded
+
+            def fake_loop(**kwargs):
+                loop_calls.append(kwargs.get("direct_generator"))
+                return (
+                    "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x=1\n+x=2\n",
+                    {"turns_used": 1, "messages": []},
+                )
+
+            th.run_agent_loop = fake_loop
+            th.grade_agent_patch = lambda task, patch, workdir, run_pytest=True: {
+                "pytest_resolved": True,
+                "fail_to_pass_verified": True,
+                "patch_size": 2,
+                "target_matched": True,
+                "syntax_valid": True,
+                "total_reward": 5.0,
+            }
+
+            sentinel_gen = DummyDirectGen()
+            rollouts = th.harvest_task_trajectories(
+                instance_id="demo_1",
+                group_size=3,
+                backend="direct",
+                direct_generator=sentinel_gen,
+                early_stop_on_pass=True,
+            )
+            assert len(rollouts) == 1, f"Expected early stop after 1st chosen rollout, got {len(rollouts)}"
+            assert rollouts[0]["cohort"] == "chosen"
+            assert loop_calls == [sentinel_gen]
+
+            # 2. Empty strict_rft trajectories must not overwrite existing output_dir weights
+            traj_dir = tmp_path / "trajs"
+            out_dir = tmp_path / "out_lora"
+            traj_dir.mkdir(parents=True, exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            sentinel_weight = out_dir / "adapter_model.safetensors"
+            sentinel_weight.write_text("KEEP_ME", encoding="utf-8")
+
+            fail_rec = {
+                "instance_id": "demo_1",
+                "patch": "",
+                "reward": 0.0,
+                "grade": {
+                    "fail_to_pass_verified": False,
+                    "target_matched": False,
+                    "patch_size": 0,
+                    "pytest_resolved": False,
+                },
+                "messages": [],
+            }
+            (traj_dir / "demo_1_trajectories.jsonl").write_text(json.dumps(fail_rec) + "\n", encoding="utf-8")
+
+            class TinyDummyModel:
+                def train(self):
+                    pass
+
+                def parameters(self):
+                    return [pipe.torch.nn.Parameter(pipe.torch.zeros(1))]
+
+            pipe.load_qlora_gemma4_31b = lambda cfg: (TinyDummyModel(), object())
+            cfg = pipe.PatchGRPOConfig(strict_rft=True, checkpoint_dir=tmp_path / "ckpts")
+            pipe.train_from_harvested_trajectories(
+                cfg,
+                trajectories_dir=traj_dir,
+                tasks_jsonl=tmp_path / "missing_tasks.jsonl",
+                output_dir=out_dir,
+                epochs=1,
+            )
+            assert sentinel_weight.read_text(encoding="utf-8") == "KEEP_ME"
+
+            # 3. Unset PATCHGRPO_SYSTEM_PROMPT_PATH resolves to eval/prompts/rft_3stage_system.md (no code_analyzer)
+            if "litellm" not in _sys.modules:
+                dummy_litellm = types.ModuleType("litellm")
+                dummy_litellm.drop_params = False
+                _sys.modules["litellm"] = dummy_litellm
+
+            captured_msgs = []
+            prev_env = os.environ.pop("PATCHGRPO_SYSTEM_PROMPT_PATH", None)
+            try:
+                class FakeRespChoiceMsg:
+                    content = "Submitting."
+                    tool_calls = [
+                        type("TC", (), {"id": "1", "function": type("F", (), {"name": "submit_patch", "arguments": "{}"})()})()
+                    ]
+                    raw_content = None
+                    sampled_token_ids = None
+
+                class FakeResp:
+                    choices = [type("C", (), {"message": FakeRespChoiceMsg()})()]
+                    usage = type("U", (), {"prompt_tokens": 10, "completion_tokens": 5})()
+
+                class FakeGen:
+                    def __call__(self, messages, tools, temperature=0.2):
+                        captured_msgs.extend(messages)
+                        return FakeResp()
+
+                class FakeTools:
+                    tool_schemas = []
+                    max_turns = 2
+                    patch_submitted = False
+
+                    def call(self, name, args):
+                        self.patch_submitted = True
+                        return '{"status": "ok"}'
+
+                    def extract_diff(self):
+                        return ""
+
+                e2e.run_agent_loop(
+                    problem_statement="Fix issue",
+                    tools=FakeTools(),
+                    max_turns=2,
+                    direct_generator=FakeGen(),
+                )
+                sys_msgs = [m["content"] for m in captured_msgs if m.get("role") == "system"]
+                assert sys_msgs and "3-stage workflow" in sys_msgs[0]
+                assert "code_analyzer" not in sys_msgs[0]
+                assert (repo_root / "eval" / "prompts" / "rft_3stage_system.md").exists()
+            finally:
+                if prev_env is not None:
+                    os.environ["PATCHGRPO_SYSTEM_PROMPT_PATH"] = prev_env
+    finally:
+        th.load_all_tasks = orig_load_all
+        th.setup_task_workspace = orig_setup_ws
+        th.WorkspaceTools = orig_ws_tools
+        th.TRAJECTORY_DIR = orig_traj_dir
+        th.run_agent_loop = orig_run_loop
+        th.grade_agent_patch = orig_grade
+        th.DirectGemmaTransformersBackend = orig_backend_cls
+        pipe.load_qlora_gemma4_31b = orig_load_qlora
+        if orig_litellm is None:
+            _sys.modules.pop("litellm", None)
+        else:
+            _sys.modules["litellm"] = orig_litellm
+
+
 if __name__ == "__main__":
     test_workspace_tools_init_signatures()
     print("[PASS] 1. test_workspace_tools_init_signatures (Blocker 1)")
@@ -838,3 +1329,11 @@ if __name__ == "__main__":
     print("[PASS] 14. test_compressed_tensors_peft_weight_proxy_and_safe_features (Compressed-Tensors PEFT Fix)")
     test_ensure_model_decompressed_warmup_hook()
     print("[PASS] 15. test_ensure_model_decompressed_warmup_hook (Decompression Hook Fix)")
+    test_fail_to_pass_reward_gate_blocks_false_positives()
+    print("[PASS] 16. test_fail_to_pass_reward_gate_blocks_false_positives (FAIL->PASS Gate)")
+    test_strict_rft_sft_skips_failures_and_enables_thinking()
+    print("[PASS] 17. test_strict_rft_sft_skips_failures_and_enables_thinking (Strict RFT + Thinking)")
+    test_multimodel_alias_resolution_and_packaging_models()
+    print("[PASS] 18. test_multimodel_alias_resolution_and_packaging_models (4-Model Packaging & E4B L4)")
+    test_distillation_harvester_shared_backend_early_stop_and_empty_rft_guard()
+    print("[PASS] 19. test_distillation_harvester_shared_backend_early_stop_and_empty_rft_guard (Distill Harvester & Guard)")

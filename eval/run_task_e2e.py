@@ -26,6 +26,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -744,24 +745,42 @@ class DirectGemmaTransformersBackend:
         model: Any = None,
         tokenizer: Any = None,
         max_new_tokens: int = 1024,
+        enable_thinking: bool = True,
     ):
         import torch
         from transformers import AutoTokenizer, AutoModelForCausalLM
         self.max_new_tokens = max_new_tokens
+        self.enable_thinking = enable_thinking
         if model is not None and tokenizer is not None:
             print("[*] Reusing pre-loaded model and tokenizer in DirectGemmaTransformersBackend...")
             self.model = model
             self.tokenizer = tokenizer
         else:
-            print(f"[*] Initializing Direct In-Process Transformers backend: {model_id}...")
-            self.tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-            self.model = AutoModelForCausalLM.from_pretrained(
-                model_id,
-                torch_dtype=torch.bfloat16,
-                device_map=device_map,
-                trust_remote_code=True,
-            )
-            print("[+] Direct In-Process Model successfully loaded into VRAM!")
+            alias_map = {
+                "gemma-4-31b-it-qat-w4a16-ct": "google/gemma-4-31B-it-qat-w4a16-ct",
+                "gemma-4-12b-it-qat-w4a16-ct": "google/gemma-4-12B-it-qat-w4a16-ct",
+                "gemma-4-e4b-it-qat-w4a16-ct": "google/gemma-4-E4B-it-qat-w4a16-ct",
+                "gemma-4-e2b-it-qat-w4a16-ct": "google/gemma-4-E2B-it-qat-w4a16-ct",
+            }
+            resolved_id = alias_map.get(str(model_id or "").strip().lower(), model_id)
+            print(f"[*] Initializing Direct In-Process Transformers backend: {resolved_id}...")
+            self.tokenizer = AutoTokenizer.from_pretrained(resolved_id, trust_remote_code=True)
+            try:
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    resolved_id,
+                    dtype=torch.bfloat16,
+                    device_map=device_map,
+                    trust_remote_code=True,
+                )
+            except TypeError:
+                self.model = AutoModelForCausalLM.from_pretrained(
+                    resolved_id,
+                    torch_dtype=torch.bfloat16,
+                    device_map=device_map,
+                    trust_remote_code=True,
+                )
+            self.model.eval()
+            print(f"[+] Direct In-Process Model '{resolved_id}' successfully loaded into VRAM!")
 
     def __call__(self, messages: list[dict], tools: list[dict], temperature: float = 0.2) -> Any:
         import torch
@@ -789,12 +808,21 @@ class DirectGemmaTransformersBackend:
             hf_messages.append(msg_copy)
 
         try:
-            prompt = self.tokenizer.apply_chat_template(
-                hf_messages,
-                tools=tools,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
+            try:
+                prompt = self.tokenizer.apply_chat_template(
+                    hf_messages,
+                    tools=tools,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=self.enable_thinking,
+                )
+            except TypeError:
+                prompt = self.tokenizer.apply_chat_template(
+                    hf_messages,
+                    tools=tools,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
         except Exception:
             # Resilient Gemma 4 turn formatting (<|turn>...<turn|>) if Jinja template fails
             lines = []
@@ -1080,17 +1108,19 @@ class DirectGemmaTransformersBackend:
         return {}
 
     def _extract_tool_calls(self, text: str) -> list[dict]:
+        # Strip private thought blocks so mentioned tool calls inside thoughts are never executed.
+        scan_text = re.sub(r'<\|thought\|?>.*?<thought\|>', '', text, flags=re.DOTALL)
         tool_calls = []
-        call_iter = re.finditer(r'call:([a-zA-Z0-9_]+)\s*\{', text)
+        call_iter = re.finditer(r'call:([a-zA-Z0-9_]+)\s*\{', scan_text)
         for m in call_iter:
             fn_name = m.group(1)
             start_brace_idx = m.end() - 1
-            payload, _ = self._extract_balanced_payload(text, start_brace_idx)
+            payload, _ = self._extract_balanced_payload(scan_text, start_brace_idx)
             parsed_args = self._parse_gemma_args(payload, fn_name=fn_name)
             tool_calls.append({"name": fn_name, "arguments": parsed_args})
 
         if not tool_calls:
-            json_matches = re.finditer(r'```(?:json)?\s*(\{[^`]*?\})\s*```', text, re.DOTALL)
+            json_matches = re.finditer(r'```(?:json)?\s*(\{[^`]*?\})\s*```', scan_text, re.DOTALL)
             for jm in json_matches:
                 try:
                     data = json.loads(jm.group(1))
@@ -1174,6 +1204,7 @@ def run_agent_loop(
     direct_generator: Any = None,
     temperature: float = 0.2,
     strategy_hint: str | None = None,
+    enable_thinking: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Executes the multi-turn agent interaction loop with Gemma 4, returning (agent_patch, loop_stats)."""
     import time
@@ -1196,7 +1227,14 @@ def run_agent_loop(
     import litellm
     litellm.drop_params = True
 
-    submission_sys_md = REPO_ROOT / "gemma-4-developer-agent" / "submission" / "prompts" / "system.md"
+    env_prompt_path = os.environ.get("PATCHGRPO_SYSTEM_PROMPT_PATH", "").strip()
+    default_rft_prompt = REPO_ROOT / "eval" / "prompts" / "rft_3stage_system.md"
+    legacy_sub_prompt = REPO_ROOT / "gemma-4-developer-agent" / "submission" / "prompts" / "system.md"
+    submission_sys_md = (
+        Path(env_prompt_path)
+        if env_prompt_path
+        else (default_rft_prompt if default_rft_prompt.exists() else legacy_sub_prompt)
+    )
     if submission_sys_md.exists():
         system_content = submission_sys_md.read_text(encoding="utf-8").strip()
     else:
@@ -1262,15 +1300,18 @@ def run_agent_loop(
             if direct_generator is not None:
                 response = direct_generator(messages=active_messages, tools=TOOL_DECLARATIONS, temperature=temperature)
             else:
-                response = litellm.completion(
-                    model=model,
-                    messages=active_messages,
-                    tools=TOOL_DECLARATIONS,
-                    api_base=api_base,
-                    api_key=api_key,
-                    temperature=temperature,
-                    max_tokens=4096,
-                )
+                comp_kwargs: dict[str, Any] = {
+                    "model": model,
+                    "messages": active_messages,
+                    "tools": TOOL_DECLARATIONS,
+                    "api_base": api_base,
+                    "api_key": api_key,
+                    "temperature": temperature,
+                    "max_tokens": 4096,
+                }
+                if enable_thinking:
+                    comp_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
+                response = litellm.completion(**comp_kwargs)
         except Exception as e:
             print(f"[ERROR] LLM completion failed: {e}")
             break
@@ -1416,6 +1457,83 @@ def compute_patchgrpo_reward(
     return round(max(0.0, reward), 3)
 
 
+def apply_test_patch_with_fallback(test_patch: str, target_dir: Path, patch_file: Path) -> bool:
+    """Writes `test_patch` to `patch_file` and applies it inside `target_dir`, returning True on exit 0."""
+    normalized = (test_patch or "").replace("\r\n", "\n")
+    if normalized and not normalized.endswith("\n"):
+        normalized += "\n"
+    patch_file.write_text(normalized, encoding="utf-8", newline="\n")
+    res = subprocess.run(
+        ["git", "apply", "--ignore-whitespace", str(patch_file)],
+        cwd=target_dir,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        res = subprocess.run(
+            ["git", "apply", "--ignore-space-change", "--ignore-whitespace", "--whitespace=nowarn", str(patch_file)],
+            cwd=target_dir,
+            capture_output=True,
+            text=True,
+        )
+    return res.returncode == 0
+
+
+def run_baseline_head_test(
+    workdir: Path,
+    test_cmd: list[str],
+    test_patch: str = "",
+    timeout_sec: int = 120,
+    tmp_parent: Path | None = None,
+) -> int | None:
+    """Runs `test_cmd` on an isolated clean `HEAD` checkout (with `test_patch` applied) and returns exit code."""
+    ctx_dir = tempfile.TemporaryDirectory(dir=str(tmp_parent) if tmp_parent else None)
+    try:
+        base_dir = Path(ctx_dir.name) / "baseline_head"
+        used_worktree = False
+        try:
+            wt_res = subprocess.run(
+                ["git", "worktree", "add", "--detach", str(base_dir), "HEAD"],
+                cwd=workdir,
+                capture_output=True,
+                text=True,
+            )
+            if wt_res.returncode == 0 and base_dir.exists():
+                used_worktree = True
+            else:
+                shutil.copytree(workdir, base_dir, dirs_exist_ok=True)
+                subprocess.run(["git", "checkout", "-f", "HEAD"], cwd=base_dir, capture_output=True)
+                subprocess.run(["git", "clean", "-fd"], cwd=base_dir, capture_output=True)
+
+            if test_patch and test_patch.strip():
+                patch_file = Path(ctx_dir.name) / "_baseline_test.patch"
+                if not apply_test_patch_with_fallback(test_patch, base_dir, patch_file):
+                    return None
+
+            res = subprocess.run(
+                test_cmd,
+                cwd=base_dir,
+                env=_build_sandbox_env(base_dir),
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+            )
+            return res.returncode
+        except subprocess.TimeoutExpired:
+            return None
+        finally:
+            if used_worktree:
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(base_dir)],
+                    cwd=workdir,
+                    capture_output=True,
+                )
+            if base_dir.exists():
+                force_rmtree(base_dir)
+    finally:
+        ctx_dir.cleanup()
+
+
 def grade_agent_patch(
     task: dict,
     agent_patch: str,
@@ -1462,26 +1580,61 @@ def grade_agent_patch(
     print(f"[*] AST Syntax Validity: {'VALID' if syntax_ok else 'SYNTAX_ERROR'}")
 
     pytest_passed = None
+    test_patch_applied = False
+    fail_to_pass_verified = False
+    baseline_pytest_returncode: int | None = None
+
     if run_pytest and task.get("test_patch"):
         print("[*] Applying hidden test_patch for Phase 2 verification...")
-        test_patch_file = workdir / "_eval_test.patch"
-        test_patch_file.write_text(task["test_patch"], encoding="utf-8")
-        subprocess.run(["git", "apply", "--ignore-whitespace", str(test_patch_file)], cwd=workdir, capture_output=True)
-
         test_files = extract_files(task["test_patch"])
-        if test_files:
-            test_target = test_files[0]
-            print(f"[*] Running targeted pytest on {test_target}...")
-            res = subprocess.run(
-                [sys.executable, "-m", "pytest", test_target, "-q"],
-                cwd=workdir,
-                env=_build_sandbox_env(workdir),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            pytest_passed = (res.returncode == 0)
-            print(f"[*] Pytest Result: {'PASSED (Score = 1.0)' if pytest_passed else 'FAILED (Score = 0.0)'} (exit: {res.returncode})")
+        with tempfile.TemporaryDirectory() as tmp_eval_dir:
+            test_patch_file = Path(tmp_eval_dir) / "_eval_test.patch"
+            test_patch_applied = apply_test_patch_with_fallback(task["test_patch"], workdir, test_patch_file)
+
+            try:
+                if test_patch_applied and test_files:
+                    print(f"[*] Running targeted pytest on {test_files}...")
+                    test_cmd = [sys.executable, "-m", "pytest", *test_files, "-q"]
+                    res = subprocess.run(
+                        test_cmd,
+                        cwd=workdir,
+                        env=_build_sandbox_env(workdir),
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                    post_rc = res.returncode
+                    if post_rc == 2:
+                        diag_src = (res.stderr or res.stdout or "").strip().replace("\n", " | ")
+                        if diag_src:
+                            print(f"[*] Pytest collection/import error (rc=2): {diag_src[:300]}")
+                    if post_rc == 0 and total_diff_lines > 0 and syntax_ok:
+                        baseline_pytest_returncode = run_baseline_head_test(
+                            workdir=workdir,
+                            test_cmd=test_cmd,
+                            test_patch=task["test_patch"],
+                            timeout_sec=120,
+                        )
+                        fail_to_pass_verified = (
+                            baseline_pytest_returncode is not None and baseline_pytest_returncode != 0
+                        )
+
+                    pytest_passed = bool(test_patch_applied and post_rc == 0 and fail_to_pass_verified)
+                    print(
+                        f"[*] Pytest Result: {'PASSED (FAIL->PASS Verified, Score = 1.0)' if pytest_passed else 'FAILED (Score = 0.0)'} "
+                        f"(post_rc={post_rc}, baseline_rc={baseline_pytest_returncode}, applied={test_patch_applied})"
+                    )
+                else:
+                    pytest_passed = False
+                    print("[*] Hidden test_patch failed to apply or touched no files; pytest_resolved=False")
+            finally:
+                if test_patch_applied:
+                    subprocess.run(
+                        ["git", "apply", "-R", "--ignore-space-change", "--ignore-whitespace", str(test_patch_file)],
+                        cwd=workdir,
+                        capture_output=True,
+                        text=True,
+                    )
 
     grade_res = {
         "instance_id": task["instance_id"],
@@ -1491,6 +1644,9 @@ def grade_agent_patch(
         "syntax_valid": syntax_ok,
         "patch_size": total_diff_lines,
         "patch_size_bytes": len(agent_patch.encode("utf-8")),
+        "test_patch_applied": test_patch_applied,
+        "baseline_pytest_returncode": baseline_pytest_returncode,
+        "fail_to_pass_verified": fail_to_pass_verified,
         "pytest_resolved": pytest_passed,
     }
     total_reward = compute_patchgrpo_reward(grade_res, task, agent_patch)

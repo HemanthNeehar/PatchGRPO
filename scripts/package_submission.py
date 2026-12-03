@@ -31,6 +31,12 @@ DEFAULT_SUBMISSION = REPO_ROOT / "gemma-4-developer-agent" / "submission"
 DEFAULT_ZIP = REPO_ROOT / "gemma-4-developer-agent" / "submission.zip"
 
 COMPETITION_MODEL = "gemma-4-31b-it-qat-w4a16-ct"
+ALLOWED_COMPETITION_MODELS = frozenset({
+    "gemma-4-31b-it-qat-w4a16-ct",
+    "gemma-4-12b-it-qat-w4a16-ct",
+    "gemma-4-e4b-it-qat-w4a16-ct",
+    "gemma-4-e2b-it-qat-w4a16-ct",
+})
 ALLOWED_EXTENSIONS = {".yaml", ".yml", ".md", ".txt", ".py", ".json", ".safetensors"}
 ROOT_CONFIG_NAMES = ("agent.yaml", "agent.yml", "root_agent.yaml", "root_agent.yml")
 ALLOWED_ADAPTER_FILES = {"adapter_config.json", "adapter_model.safetensors", "README.md"}
@@ -143,8 +149,10 @@ def validate_submission(root: Path, allow_placeholder: bool = False) -> tuple[li
 
     walk(root / roots[0])
     notes.append(f"declared models: {sorted(models)}; adapters referenced: {sorted(adapters_used)}")
-    if models != {COMPETITION_MODEL}:
-        problems.append(f"all agents must declare exactly '{COMPETITION_MODEL}', found {sorted(models)}")
+    if len(models) != 1 or not models.issubset(ALLOWED_COMPETITION_MODELS):
+        problems.append(
+            f"all agents must declare one shared model from {sorted(ALLOWED_COMPETITION_MODELS)}, found {sorted(models)}"
+        )
 
     adapters_dir = root / "adapters"
     on_disk = sorted(d.name for d in adapters_dir.iterdir() if d.is_dir()) if adapters_dir.exists() else []
@@ -184,7 +192,7 @@ def validate_submission(root: Path, allow_placeholder: bool = False) -> tuple[li
             warnings.append(f"adapter '{name}' is byte-identical to '{seen_hashes[key]}'")
         seen_hashes[key] = name
 
-        placeholder = bool(cfg.get("layers_to_transform")) or rank < 8 or n_params < 5_000_000
+        placeholder = bool(cfg.get("layers_to_transform")) or rank < 8 or n_params < 1_000_000
         if placeholder:
             msg = (
                 f"adapter '{name}' looks like a PLACEHOLDER (r={rank}, layers_to_transform="

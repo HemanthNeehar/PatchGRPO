@@ -87,6 +87,20 @@ ALLOWED_SUBMISSION_ADAPTER_FILES = frozenset({
 # 1. Hyperparameters & Configuration
 # ==============================================================================
 
+KAGGLE_MODEL_ALIAS_TO_HF = {
+    "gemma-4-31b-it-qat-w4a16-ct": "google/gemma-4-31B-it-qat-w4a16-ct",
+    "gemma-4-12b-it-qat-w4a16-ct": "google/gemma-4-12B-it-qat-w4a16-ct",
+    "gemma-4-e4b-it-qat-w4a16-ct": "google/gemma-4-E4B-it-qat-w4a16-ct",
+    "gemma-4-e2b-it-qat-w4a16-ct": "google/gemma-4-E2B-it-qat-w4a16-ct",
+}
+
+
+def resolve_hf_model_id(model_name: str) -> str:
+    """Resolve a Kaggle competition model alias or pass through an explicit Hugging Face model ID."""
+    key = str(model_name or "").strip()
+    return KAGGLE_MODEL_ALIAS_TO_HF.get(key.lower(), key)
+
+
 @dataclass
 class PatchGRPOConfig:
     base_model_id: str = "google/gemma-4-31B-it-qat-w4a16-ct"
@@ -107,7 +121,7 @@ class PatchGRPOConfig:
     max_new_tokens: int = 1024
     max_seq_length: int = 6144             # Max total tokens for multi-turn trajectory masking
     logprob_chunk_size: int = 128          # Token chunk size for checkpointed cross-entropy log-probs
-    max_turns_per_candidate: int = 8       # Bound turns per candidate rollout
+    max_turns_per_candidate: int = 20      # Bound turns per candidate rollout (3-stage aligned)
     gradient_accumulation_steps: int = 2   # Optimizer step every N active task groups
     ppo_epochs: int = 2                    # Inner PPO epochs per rollout batch (makes ratio != 1.0 on epoch 2+)
     save_every_n_steps: int = 2            # Save periodic checkpoint to `checkpoint_dir` every N optimizer steps
@@ -119,7 +133,29 @@ class PatchGRPOConfig:
     positive_advantages_only: bool = True  # Clamp A_i >= 0 in both online and offline mode (prevents negative gradients on tool calling)
     positive_advantages_only_offline: bool = True  # Backwards compatibility alias
     interleave_repos: bool = True          # Round-robin tasks by repository for balanced training distribution
+    enable_thinking: bool = True           # Match Gemma 4 Kaggle harness thinking mode (`enable_thinking=True`)
+    strict_rft: bool = False               # Strict Rejection-Sampled SFT (trains ONLY on verified FAIL->PASS rollouts)
     seed: int = 42
+
+
+def is_verified_fail_to_pass_record(rec: dict[str, Any]) -> bool:
+    """Returns True strictly when a rollout produced a verified FAIL->PASS patch."""
+    if not isinstance(rec, dict):
+        return False
+    grade = rec.get("grade")
+    if not isinstance(grade, dict):
+        return False
+    if grade.get("fail_to_pass_verified") is not True:
+        return False
+    if grade.get("pytest_resolved") is not True:
+        return False
+    if grade.get("syntax_valid") is False:
+        return False
+    if grade.get("target_matched") is False:
+        return False
+    patch_size = int(grade.get("patch_size") or rec.get("patch_size") or 0)
+    has_patch = patch_size > 0 or bool((rec.get("patch") or "").strip())
+    return has_patch
 
 
 def set_global_seed(seed: int) -> None:
@@ -150,10 +186,10 @@ EXPLORATION_STRATEGIES = [
         "name": "Direct_RootCause",
         "temperature": 0.6,
         "hint": (
-            "[Exploration Strategy 1: Direct Root-Cause Fix]\n"
-            "Focus directly on the primary symbol and file mentioned in the problem statement. "
-            "Read the target lines immediately, apply the cleanest minimal surgical `edit_file`, "
-            "verify with a quick pytest command, and call `submit_patch`."
+            "[Exploration Strategy 1: 3-Stage Localize -> Repro -> Verify]\n"
+            "Identify the primary symbol and file from the problem statement, reproduce the failure in "
+            "`/tmp/repro.py` first (`FAIL -> PASS`), apply a clean minimal `edit_file`, verify with a "
+            "targeted pytest command (never bare pytest), and call `submit_patch`."
         ),
     },
     {
@@ -161,9 +197,9 @@ EXPLORATION_STRATEGIES = [
         "temperature": 0.8,
         "hint": (
             "[Exploration Strategy 2: Call-Graph & Caller/Callee Inspection]\n"
-            "Before editing, use `get_code_neighbors` or `search_similar_code` (or inspect callers/callees) "
-            "to check how upstream/downstream functions interact with the target symbol. "
-            "Ensure your fix preserves caller invariants, run targeted pytest, and call `submit_patch`."
+            "Use `search_similar_code` and 1-hop `get_code_neighbors` to inspect how upstream/downstream "
+            "functions interact with the target symbol before editing. Reproduce in `/tmp/repro.py`, "
+            "preserve caller invariants, run targeted pytest, and call `submit_patch`."
         ),
     },
     {
@@ -320,6 +356,7 @@ class DeterministicRewardEngine:
         instance_id: str = "",
         snapshots_dir: Optional[Path] = None,
         test_patch: str = "",
+        require_fail_to_pass: bool = False,
     ) -> tuple[float, dict[str, Any]]:
         from eval.run_task_e2e import compute_patchgrpo_reward
 
@@ -327,6 +364,9 @@ class DeterministicRewardEngine:
             "syntax_valid": False,
             "tests_passed": False,
             "pytest_resolved": False,
+            "test_patch_applied": False,
+            "fail_to_pass_verified": False,
+            "baseline_pytest_returncode": None,
             "localized_correctly": False,
             "target_matched": False,
             "agent_files": [],
@@ -414,16 +454,16 @@ class DeterministicRewardEngine:
                     metrics["syntax_valid"] = True
 
                 if metrics["syntax_valid"]:
-                    if test_patch and test_patch.strip():
-                        test_patch_file.write_text(test_patch, encoding="utf-8", newline="\n")
-                        subprocess.run(
-                            ["git", "apply", "--ignore-space-change", "--ignore-whitespace", "--whitespace=nowarn", str(test_patch_file)],
-                            cwd=workspace_dir,
-                            capture_output=True,
-                            text=True,
-                        )
+                    from eval.run_task_e2e import apply_test_patch_with_fallback, run_baseline_head_test
+
+                    has_test_patch = bool(test_patch and test_patch.strip())
+                    if has_test_patch:
+                        tp_applied = apply_test_patch_with_fallback(test_patch, workspace_dir, test_patch_file)
                         if test_patch_file.exists():
                             test_patch_file.unlink()
+                    else:
+                        tp_applied = True
+                    metrics["test_patch_applied"] = tp_applied
 
                     try:
                         from eval.run_task_e2e import _build_sandbox_env
@@ -433,20 +473,34 @@ class DeterministicRewardEngine:
                         sub_env["PYTHONPATH"] = os.pathsep.join(
                             [str((workspace_dir / "src").resolve()), str(workspace_dir.resolve())]
                         )
-                    try:
-                        proc = subprocess.run(
-                            test_cmd,
-                            cwd=workspace_dir,
-                            env=sub_env,
-                            capture_output=True,
-                            text=True,
-                            timeout=timeout_sec,
-                        )
-                        if proc.returncode == 0:
-                            metrics["tests_passed"] = True
-                            metrics["pytest_resolved"] = True
-                    except subprocess.TimeoutExpired:
-                        logger.warning(f"Test command timed out after {timeout_sec}s on {instance_id}")
+                    if tp_applied:
+                        try:
+                            proc = subprocess.run(
+                                test_cmd,
+                                cwd=workspace_dir,
+                                env=sub_env,
+                                capture_output=True,
+                                text=True,
+                                timeout=timeout_sec,
+                            )
+                            if proc.returncode == 0:
+                                if require_fail_to_pass:
+                                    base_rc = run_baseline_head_test(
+                                        workdir=workspace_dir,
+                                        test_cmd=test_cmd,
+                                        test_patch=test_patch if has_test_patch else "",
+                                        timeout_sec=timeout_sec,
+                                    )
+                                    metrics["baseline_pytest_returncode"] = base_rc
+                                    metrics["fail_to_pass_verified"] = (base_rc is not None and base_rc != 0)
+                                    if metrics["fail_to_pass_verified"]:
+                                        metrics["tests_passed"] = True
+                                        metrics["pytest_resolved"] = True
+                                else:
+                                    metrics["tests_passed"] = True
+                                    metrics["pytest_resolved"] = True
+                        except subprocess.TimeoutExpired:
+                            logger.warning(f"Test command timed out after {timeout_sec}s on {instance_id}")
 
             finally:
                 if patch_file.exists():
@@ -612,6 +666,7 @@ def format_gemma4_chat_prompt(
     messages: list[dict[str, Any]],
     tools: Optional[list[dict[str, Any]]] = None,
     add_generation_prompt: bool = True,
+    enable_thinking: bool = True,
 ) -> str:
     """Formats a conversation using `tokenizer.apply_chat_template(messages, tools=TOOL_DECLARATIONS)`
     with a Gemma 4 `<|turn>...<turn|>` fallback.
@@ -633,7 +688,10 @@ def format_gemma4_chat_prompt(
             }
             if tools:
                 kwargs["tools"] = tools
-            return tokenizer.apply_chat_template(norm_msgs, **kwargs)
+            try:
+                return tokenizer.apply_chat_template(norm_msgs, enable_thinking=enable_thinking, **kwargs)
+            except TypeError:
+                return tokenizer.apply_chat_template(norm_msgs, **kwargs)
         except Exception as exc:
             logger.warning(f"apply_chat_template failed ({exc}); using Gemma 4 <|turn> fallback.")
 
@@ -739,6 +797,7 @@ def _compute_multi_turn_token_ids_and_mask(
     tokenizer: Any,
     messages: list[dict[str, Any]],
     max_seq_length: int = 6144,
+    enable_thinking: bool = True,
 ) -> tuple[list[int], list[float], Optional[int]]:
     """Computes `(token_ids, loss_mask, first_asst_idx)` in pure Python (`N1`, `N2` Fixed).
 
@@ -770,12 +829,21 @@ def _compute_multi_turn_token_ids_and_mask(
 
             for k, orig_m in enumerate(messages):
                 role = orig_m.get("role", "user")
-                prefix_str = tokenizer.apply_chat_template(
-                    norm_msgs[: k + 1],
-                    tools=TOOL_DECLARATIONS,
-                    tokenize=False,
-                    add_generation_prompt=False,
-                )
+                try:
+                    prefix_str = tokenizer.apply_chat_template(
+                        norm_msgs[: k + 1],
+                        tools=TOOL_DECLARATIONS,
+                        tokenize=False,
+                        add_generation_prompt=False,
+                        enable_thinking=enable_thinking,
+                    )
+                except TypeError:
+                    prefix_str = tokenizer.apply_chat_template(
+                        norm_msgs[: k + 1],
+                        tools=TOOL_DECLARATIONS,
+                        tokenize=False,
+                        add_generation_prompt=False,
+                    )
                 has_bos = prefix_str.lstrip().startswith(bos_tok)
                 cur_ids = tokenizer.encode(
                     prefix_str,
@@ -794,12 +862,21 @@ def _compute_multi_turn_token_ids_and_mask(
                     # N1 Fix: Separate the `<|turn>model\n` generation-prompt header (mask=0.0)
                     # from the assistant's generated body tokens (mask=1.0)!
                     if k > 0:
-                        hdr_str = tokenizer.apply_chat_template(
-                            norm_msgs[:k],
-                            tools=TOOL_DECLARATIONS,
-                            tokenize=False,
-                            add_generation_prompt=True,
-                        )
+                        try:
+                            hdr_str = tokenizer.apply_chat_template(
+                                norm_msgs[:k],
+                                tools=TOOL_DECLARATIONS,
+                                tokenize=False,
+                                add_generation_prompt=True,
+                                enable_thinking=enable_thinking,
+                            )
+                        except TypeError:
+                            hdr_str = tokenizer.apply_chat_template(
+                                norm_msgs[:k],
+                                tools=TOOL_DECLARATIONS,
+                                tokenize=False,
+                                add_generation_prompt=True,
+                            )
                         hdr_has_bos = hdr_str.lstrip().startswith(bos_tok)
                         hdr_ids = tokenizer.encode(
                             hdr_str,
@@ -931,7 +1008,10 @@ def tokenize_multi_turn_trajectory(
     """Builds `(full_ids, response_mask, prompt_len)` for a candidate trajectory (`R2-1`, `N1`, `N2`)."""
     if messages and len(messages) >= 3:
         token_ids, loss_mask, first_asst_idx = _compute_multi_turn_token_ids_and_mask(
-            tokenizer, messages, max_seq_length=config.max_seq_length
+            tokenizer,
+            messages,
+            max_seq_length=config.max_seq_length,
+            enable_thinking=getattr(config, "enable_thinking", True),
         )
         if first_asst_idx is not None and first_asst_idx > 0 and sum(loss_mask[first_asst_idx:]) > 0:
             full_ids = torch.tensor([token_ids], dtype=torch.long, device=device)
@@ -1738,8 +1818,9 @@ def compute_patchgrpo_loss(
     call_backward: bool = False,
     loss_scale: float = 1.0,
     positive_advantages_only: bool = False,
+    strict_rft_weights: Optional[list[float]] = None,
 ) -> tuple[Any, dict[str, float]]:
-    """Computes the Critic-Free PatchGRPO objective across G candidates:
+    """Computes the Critic-Free PatchGRPO objective (or strict Rejection-Sampled SFT + KL when `strict_rft_weights` is provided).
 
       A_i = (R_i - mean(R)) / max(std(R), min_reward_std_scale)
       ratio_{i,t} = exp(log pi_theta(y_{i,t} | x_i, y_{i,<t}) - log pi_old(y_{i,t} | x_i, y_{i,<t}))
@@ -1750,9 +1831,10 @@ def compute_patchgrpo_loss(
     device = _get_model_input_device(model)
     r_tensor = torch.tensor(rewards, dtype=torch.float32, device=device)
     mean_r = r_tensor.mean()
-    std_r = r_tensor.std(unbiased=False)
+    std_r = r_tensor.std(unbiased=False) if r_tensor.numel() > 1 else torch.tensor(0.0, device=device)
 
-    if std_r < 1e-4:
+    is_strict_rft = strict_rft_weights is not None
+    if not is_strict_rft and std_r < 1e-4:
         return torch.tensor(0.0, device=device, requires_grad=True), {
             "mean_reward": mean_r.item(),
             "std_reward": 0.0,
@@ -1761,14 +1843,17 @@ def compute_patchgrpo_loss(
             "skipped_zero_var": 1.0,
         }
 
-    std_denom = torch.clamp(std_r, min=config.min_reward_std_scale)
-    advantages = (r_tensor - mean_r) / (std_denom + 1e-6)
-    if positive_advantages_only:
-        advantages = torch.clamp(advantages, min=0.0)
+    if is_strict_rft:
+        advantages = torch.tensor(strict_rft_weights, dtype=torch.float32, device=device)
+    else:
+        std_denom = torch.clamp(std_r, min=config.min_reward_std_scale)
+        advantages = (r_tensor - mean_r) / (std_denom + 1e-6)
+        if positive_advantages_only:
+            advantages = torch.clamp(advantages, min=0.0)
 
     prepared_candidates: list[tuple[int, Any, Any, int, Any]] = []
     for idx, (resp_text, adv) in enumerate(zip(candidate_responses, advantages)):
-        if positive_advantages_only and adv.item() <= 1e-6:
+        if (is_strict_rft or positive_advantages_only) and adv.item() <= 1e-6:
             continue
         cand_prompt = prompt[idx] if isinstance(prompt, list) else prompt
         msgs = candidate_messages[idx] if (candidate_messages and idx < len(candidate_messages)) else None
@@ -1831,23 +1916,27 @@ def compute_patchgrpo_loss(
         else:
             token_kl = torch.zeros_like(token_lp)
 
-        old_lp = None
-        if old_log_probs is not None and idx < len(old_log_probs):
-            old_lp = old_log_probs[idx]
-        if old_lp is None or old_lp.shape != token_lp.shape:
-            old_lp = token_lp.detach()
+        if is_strict_rft:
+            ratio = torch.ones_like(token_lp)
+            per_token_loss = (-token_lp * adv + config.kl_beta * token_kl) * response_mask
         else:
-            old_lp = old_lp.to(device=device, dtype=token_lp.dtype)
+            old_lp = None
+            if old_log_probs is not None and idx < len(old_log_probs):
+                old_lp = old_log_probs[idx]
+            if old_lp is None or old_lp.shape != token_lp.shape:
+                old_lp = token_lp.detach()
+            else:
+                old_lp = old_lp.to(device=device, dtype=token_lp.dtype)
 
-        log_ratio = ((token_lp - old_lp) * response_mask).clamp(min=-10.0, max=10.0)
-        ratio = torch.exp(log_ratio)
-        clipped_ratio = torch.clamp(ratio, 1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
+            log_ratio = ((token_lp - old_lp) * response_mask).clamp(min=-10.0, max=10.0)
+            ratio = torch.exp(log_ratio)
+            clipped_ratio = torch.clamp(ratio, 1.0 - config.clip_epsilon, 1.0 + config.clip_epsilon)
 
-        surr1 = ratio * adv
-        surr2 = clipped_ratio * adv
-        policy_obj = torch.min(surr1, surr2)
+            surr1 = ratio * adv
+            surr2 = clipped_ratio * adv
+            policy_obj = torch.min(surr1, surr2)
 
-        per_token_loss = -(policy_obj - config.kl_beta * token_kl) * response_mask
+            per_token_loss = -(policy_obj - config.kl_beta * token_kl) * response_mask
         cand_loss = (per_token_loss.sum() / mask_tokens) / num_valid
 
         if call_backward and cand_loss.requires_grad:
@@ -2020,6 +2109,9 @@ def train_from_harvested_trajectories(
     traj_files = sorted(trajectories_dir.glob("*_trajectories.jsonl"))
     logger.info(f"Found {len(traj_files)} harvested trajectory groups in {trajectories_dir}")
 
+    strict_rft = bool(getattr(config, "strict_rft", False))
+    min_records = 1 if strict_rft else 2
+
     prepared_groups: list[dict[str, Any]] = []
     for tf in traj_files:
         records = [
@@ -2027,7 +2119,7 @@ def train_from_harvested_trajectories(
             for line in tf.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        if len(records) < 2:
+        if len(records) < min_records:
             continue
 
         instance_id = records[0]["instance_id"]
@@ -2036,9 +2128,23 @@ def train_from_harvested_trajectories(
 
         for r in records:
             if isinstance(r.get("grade"), dict):
-                recomputed = compute_patchgrpo_reward(r["grade"], task, r.get("patch", ""))
+                sanitized_grade = dict(r["grade"])
+                if (
+                    sanitized_grade.get("fail_to_pass_verified") is False
+                    or not sanitized_grade.get("target_matched")
+                    or int(sanitized_grade.get("patch_size", 0) or 0) <= 0
+                ):
+                    sanitized_grade["pytest_resolved"] = False
+                recomputed = compute_patchgrpo_reward(sanitized_grade, task, r.get("patch", ""))
                 r["reward"] = recomputed
                 r["grade"]["total_reward"] = recomputed
+
+        if strict_rft:
+            passing_records = [r for r in records if is_verified_fail_to_pass_record(r)]
+            if not passing_records:
+                logger.info(f"Strict RFT skipped {instance_id}: 0/{len(records)} verified FAIL->PASS records")
+                continue
+            records = passing_records
 
         prompt = format_gemma4_chat_prompt(
             tokenizer,
@@ -2052,6 +2158,7 @@ def train_from_harvested_trajectories(
                 }
             ],
             add_generation_prompt=True,
+            enable_thinking=getattr(config, "enable_thinking", True),
         )
 
         candidate_responses = [extract_training_target_from_record(r) for r in records]
@@ -2060,17 +2167,35 @@ def train_from_harvested_trajectories(
             (r.get("messages") if r.get("messages") else None)
             for r in records
         ]
-        rewards = compute_tie_broken_rewards(records, max_turns=config.max_turns_per_candidate)
 
-        r_tensor = torch.tensor(rewards, dtype=torch.float32)
-        std_r = r_tensor.std(unbiased=False).item()
-        if std_r < 1e-4 or not any(c.strip() for c in candidate_responses):
-            logger.info(f"Skipping {instance_id} (zero reward variance std={std_r:.4f} or no valid patches)")
-            continue
+        if strict_rft:
+            rewards = [float(r.get("reward", 5.0)) for r in records]
+            strict_weights = [1.0] * len(records)
+            old_lps = [None] * len(records)
+            if not any(c.strip() for c in candidate_responses) and not any(candidate_messages):
+                logger.info(f"Strict RFT skipped {instance_id}: no valid targets or trajectories")
+                continue
+            logger.info(
+                f"Prepared strict RFT group {instance_id}: {len(records)} verified FAIL->PASS trajectory(ies)"
+            )
+        else:
+            rewards = compute_tie_broken_rewards(records, max_turns=config.max_turns_per_candidate)
+            strict_weights = None
 
-        old_lps = compute_group_old_log_probs(
-            model, tokenizer, prompt, candidate_responses, config, candidate_messages=candidate_messages
-        )
+            r_tensor = torch.tensor(rewards, dtype=torch.float32)
+            std_r = r_tensor.std(unbiased=False).item()
+            if std_r < 1e-4 or not any(c.strip() for c in candidate_responses):
+                logger.info(f"Skipping {instance_id} (zero reward variance std={std_r:.4f} or no valid patches)")
+                continue
+
+            old_lps = compute_group_old_log_probs(
+                model, tokenizer, prompt, candidate_responses, config, candidate_messages=candidate_messages
+            )
+            logger.info(
+                f"Prepared group {instance_id}: tie-broken rewards={rewards} "
+                f"(valid_targets={sum(1 for c in candidate_responses if c.strip())}/{len(candidate_responses)})"
+            )
+
         prepared_groups.append({
             "instance_id": instance_id,
             "prompt": prompt,
@@ -2078,10 +2203,20 @@ def train_from_harvested_trajectories(
             "candidate_messages": candidate_messages,
             "rewards": rewards,
             "old_log_probs": old_lps,
+            "strict_rft_weights": strict_weights,
         })
+
+    if strict_rft:
+        if not prepared_groups:
+            logger.warning(
+                f"Strict RFT found 0 verified FAIL->PASS trajectories in {trajectories_dir}; "
+                f"returning without overwriting {output_dir}."
+            )
+            return
+        total_verified = sum(len(g["candidate_responses"]) for g in prepared_groups)
         logger.info(
-            f"Prepared group {instance_id}: tie-broken rewards={rewards} "
-            f"(valid_targets={sum(1 for c in candidate_responses if c.strip())}/{len(candidate_responses)})"
+            f"[Distill/Strict-RFT] Loaded {total_verified} verified FAIL->PASS trajectory(ies) "
+            f"across {len(prepared_groups)} task(s)."
         )
 
     model.train()
@@ -2089,9 +2224,13 @@ def train_from_harvested_trajectories(
     optimizer.zero_grad()
 
     mode_label = (
-        "Advantage-Weighted Multi-Turn SFT (RWR + KL)"
-        if config.positive_advantages_only_offline
-        else "Offline PatchGRPO"
+        "Strict Rejection-Sampled SFT (FAIL->PASS + KL)"
+        if strict_rft
+        else (
+            "Advantage-Weighted Multi-Turn SFT (RWR + KL)"
+            if config.positive_advantages_only_offline
+            else "Offline PatchGRPO"
+        )
     )
     for epoch in range(start_epoch, epochs + 1):
         logger.info(f"=== {mode_label} Epoch {epoch}/{epochs} (grad_accum={grad_accum}) ===")
@@ -2110,6 +2249,7 @@ def train_from_harvested_trajectories(
                 call_backward=True,
                 loss_scale=1.0 / float(grad_accum),
                 positive_advantages_only=config.positive_advantages_only_offline,
+                strict_rft_weights=group.get("strict_rft_weights"),
             )
 
             if stats["skipped_zero_var"] == 0.0:
@@ -2213,6 +2353,7 @@ def train_patchgrpo_pipeline(
             model=model,
             tokenizer=tokenizer,
             max_new_tokens=config.max_new_tokens,
+            enable_thinking=getattr(config, "enable_thinking", True),
         )
 
     bos_tok = getattr(tokenizer, "bos_token", None) or "<bos>"
@@ -2243,6 +2384,7 @@ def train_patchgrpo_pipeline(
                 }
             ],
             add_generation_prompt=True,
+            enable_thinking=getattr(config, "enable_thinking", True),
         )
 
         workspace_dir = Path(tempfile.mkdtemp(prefix=f"patchgrpo_ws_{instance_id}_"))
@@ -2250,6 +2392,7 @@ def train_patchgrpo_pipeline(
         candidate_responses: list[str] = []
         candidate_messages: list[Optional[list[dict[str, Any]]]] = []
         rollout_records: list[dict[str, Any]] = []
+        online_passing_mask: list[bool] = []
 
         logger.info(f"[Step {step}/{len(tasks)}] Sampling G={config.group_size} candidates for {instance_id}...")
 
@@ -2281,6 +2424,7 @@ def train_patchgrpo_pipeline(
                             direct_generator=shared_backend,
                             temperature=strat["temperature"],
                             strategy_hint=strat["hint"],
+                            enable_thinking=getattr(config, "enable_thinking", True),
                         )
                         grade = grade_agent_patch(
                             task=task,
@@ -2294,16 +2438,25 @@ def train_patchgrpo_pipeline(
                             "instance_id": instance_id,
                             "candidate_idx": g_idx,
                             "reward": base_r,
+                            "grade": grade,
                             "patch": agent_patch,
                             "patch_size": grade.get("patch_size", 0),
                             "patch_submitted": bool(tools.patch_submitted),
                             "turns_used": loop_stats.get("turns_used", 0),
                             "messages": msgs,
                         }
+                        is_pass = is_verified_fail_to_pass_record(rec)
                         rollout_records.append(rec)
+                        online_passing_mask.append(is_pass)
                         candidate_prompts.append(base_prompt)
                         candidate_responses.append(extract_training_target_from_record(rec))
                         candidate_messages.append(msgs if msgs else None)
+                        if getattr(config, "strict_rft", False) and is_pass:
+                            logger.info(
+                                f"[Strict-RFT] Verified FAIL->PASS achieved on rollout {g_idx + 1}/{config.group_size}; "
+                                f"early-stopping remaining rollouts for {instance_id}."
+                            )
+                            break
 
                     rewards = compute_tie_broken_rewards(rollout_records, max_turns=config.max_turns_per_candidate)
                     # Persist online 31B rollouts to disk immediately so they are never lost on disconnect
@@ -2354,7 +2507,7 @@ def train_patchgrpo_pipeline(
                         candidate_prompts.append(strat_prompt)
                         candidate_responses.append(raw_gen_text)
                         candidate_messages.append(None)
-                        r_val, _ = DeterministicRewardEngine.evaluate_candidate_patch(
+                        r_val, single_grade = DeterministicRewardEngine.evaluate_candidate_patch(
                             workspace_dir=workspace_dir,
                             patch_str=clean_gen_text,
                             target_files=target_files,
@@ -2362,31 +2515,28 @@ def train_patchgrpo_pipeline(
                             instance_id=instance_id,
                             snapshots_dir=snapshots_dir,
                             test_patch=test_patch,
+                            require_fail_to_pass=True,
                         )
                         rewards.append(r_val)
+                        online_passing_mask.append(
+                            is_verified_fail_to_pass_record({"grade": single_grade, "patch": clean_gen_text})
+                        )
         finally:
             _force_rmtree(workspace_dir)
 
         r_tensor = torch.tensor(rewards, dtype=torch.float32)
-        std_r = r_tensor.std(unbiased=False).item()
-        if std_r < 1e-4 or not any(c.strip() for c in candidate_responses):
-            logger.info(f"Step {step} ({instance_id}): Skipping zero-variance group (rewards={rewards})")
-            if instance_id not in completed_set:
-                completed_tasks.append(instance_id)
-                completed_set.add(instance_id)
-            continue
-
-        old_lps = compute_group_old_log_probs(
-            model,
-            tokenizer,
-            candidate_prompts,
-            candidate_responses,
-            config,
-            candidate_messages=candidate_messages,
-        )
-        model.train()
-
-        for ppo_ep in range(config.ppo_epochs):
+        strict_rft = bool(getattr(config, "strict_rft", False))
+        if strict_rft:
+            if not any(online_passing_mask):
+                logger.info(
+                    f"Step {step} ({instance_id}): Strict RFT skipped (0/{len(rewards)} verified FAIL->PASS; rewards={rewards})"
+                )
+                if instance_id not in completed_set:
+                    completed_tasks.append(instance_id)
+                    completed_set.add(instance_id)
+                continue
+            model.train()
+            strict_weights = [1.0 if ok else 0.0 for ok in online_passing_mask]
             loss, stats = compute_patchgrpo_loss(
                 model=model,
                 tokenizer=tokenizer,
@@ -2394,22 +2544,64 @@ def train_patchgrpo_pipeline(
                 candidate_responses=candidate_responses,
                 rewards=rewards,
                 config=config,
-                old_log_probs=old_lps,
+                old_log_probs=None,
                 candidate_messages=candidate_messages,
                 call_backward=True,
-                loss_scale=1.0 / float(grad_accum * config.ppo_epochs),
-                positive_advantages_only=getattr(config, "positive_advantages_only", True),
+                loss_scale=1.0 / float(grad_accum),
+                strict_rft_weights=strict_weights,
             )
             if stats["skipped_zero_var"] == 0.0:
                 vram_gb = (
                     torch.cuda.max_memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else 0.0
                 )
                 logger.info(
-                    f"Step {step} PPO-Epoch {ppo_ep + 1}/{config.ppo_epochs}: "
+                    f"Step {step} Strict-RFT ({sum(online_passing_mask)}/{len(rewards)} pass): "
                     f"loss={loss.item():.4f} | mean_R={stats['mean_reward']:.3f} | "
-                    f"std_R={stats['std_reward']:.3f} | KL={stats['mean_kl']:.4f} | "
-                    f"ratio={stats['mean_ratio']:.3f} | peak_VRAM={vram_gb:.2f}GB"
+                    f"KL={stats['mean_kl']:.4f} | peak_VRAM={vram_gb:.2f}GB"
                 )
+        else:
+            std_r = r_tensor.std(unbiased=False).item()
+            if std_r < 1e-4 or not any(c.strip() for c in candidate_responses):
+                logger.info(f"Step {step} ({instance_id}): Skipping zero-variance group (rewards={rewards})")
+                if instance_id not in completed_set:
+                    completed_tasks.append(instance_id)
+                    completed_set.add(instance_id)
+                continue
+
+            old_lps = compute_group_old_log_probs(
+                model,
+                tokenizer,
+                candidate_prompts,
+                candidate_responses,
+                config,
+                candidate_messages=candidate_messages,
+            )
+            model.train()
+
+            for ppo_ep in range(config.ppo_epochs):
+                loss, stats = compute_patchgrpo_loss(
+                    model=model,
+                    tokenizer=tokenizer,
+                    prompt=candidate_prompts,
+                    candidate_responses=candidate_responses,
+                    rewards=rewards,
+                    config=config,
+                    old_log_probs=old_lps,
+                    candidate_messages=candidate_messages,
+                    call_backward=True,
+                    loss_scale=1.0 / float(grad_accum * config.ppo_epochs),
+                    positive_advantages_only=getattr(config, "positive_advantages_only", True),
+                )
+                if stats["skipped_zero_var"] == 0.0:
+                    vram_gb = (
+                        torch.cuda.max_memory_allocated() / (1024 ** 3) if torch.cuda.is_available() else 0.0
+                    )
+                    logger.info(
+                        f"Step {step} PPO-Epoch {ppo_ep + 1}/{config.ppo_epochs}: "
+                        f"loss={loss.item():.4f} | mean_R={stats['mean_reward']:.3f} | "
+                        f"std_R={stats['std_reward']:.3f} | KL={stats['mean_kl']:.4f} | "
+                        f"ratio={stats['mean_ratio']:.3f} | peak_VRAM={vram_gb:.2f}GB"
+                    )
 
         if instance_id not in completed_set:
             completed_tasks.append(instance_id)
@@ -2491,16 +2683,36 @@ if __name__ == "__main__":
         default=PROJECT_ROOT / "results" / "checkpoints",
         help="Directory outside submission/ where periodic training checkpoints are stored (N3)",
     )
-    parser.add_argument("--epochs", type=int, default=2, help="Number of epochs for offline trajectory training")
-    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="google/gemma-4-31B-it-qat-w4a16-ct",
+        help=(
+            "Base model ID or Kaggle competition alias "
+            "(e.g. gemma-4-31b-it-qat-w4a16-ct, gemma-4-12b-it-qat-w4a16-ct, "
+            "gemma-4-e4b-it-qat-w4a16-ct, gemma-4-e2b-it-qat-w4a16-ct)"
+        ),
+    )
+    parser.add_argument(
+        "--max-seq-length",
+        type=int,
+        default=None,
+        help="Max sequence length during training (default: 4096 for non-31B L4 runs, 6144 for 31B)",
+    )
+    parser.add_argument("--epochs", type=int, default=None, help="Number of epochs for offline trajectory training (default: 1 under --rft-strict, 2 otherwise)")
+    parser.add_argument("--lr", type=float, default=None, help="Learning rate (default: 5e-6 under --rft-strict, 2e-5 otherwise)")
     parser.add_argument("--online", action="store_true", help="Explicitly enable online on-policy training mode")
+    parser.add_argument("--rft-strict", action="store_true", help="Strict Rejection-Sampled SFT: train ONLY on verified FAIL->PASS trajectories (zero updates on failing rollouts)")
+    parser.add_argument("--max-turns", type=int, default=None, help="Max agent turns per rollout (default: 10 under --rft-strict, 20 otherwise)")
+    parser.add_argument("--max-new-tokens", type=int, default=None, help="Max new tokens per generation turn (default: 2048 under --rft-strict, 1024 otherwise)")
+    parser.add_argument("--no-thinking", action="store_true", help="Disable Gemma 4 thinking mode (`enable_thinking=False`)")
     parser.add_argument(
         "--candidates-per-task",
         "--group-size",
         dest="group_size",
         type=int,
-        default=4,
-        help="Number of candidate rollouts per task in online mode or group size (default: 4)",
+        default=None,
+        help="Number of candidate rollouts per task in online mode or group size (default: 2 under --rft-strict, 4 otherwise)",
     )
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--save-every", type=int, default=2, help="Save intermediate checkpoint every N optimizer steps")
@@ -2540,9 +2752,25 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
+    resolved_model_id = resolve_hf_model_id(args.model)
+    resolved_max_seq_length = (
+        args.max_seq_length
+        if args.max_seq_length is not None
+        else (4096 if "31b" not in resolved_model_id.lower() else 6144)
+    )
+    resolved_lr = args.lr if args.lr is not None else (5e-6 if args.rft_strict else 2e-5)
+    resolved_max_new_tokens = args.max_new_tokens if args.max_new_tokens is not None else (2048 if args.rft_strict else 1024)
+    resolved_epochs = args.epochs if args.epochs is not None else (1 if args.rft_strict else 2)
+    resolved_max_turns = args.max_turns if args.max_turns is not None else (10 if args.rft_strict else 20)
+    resolved_group_size = args.group_size if args.group_size is not None else (2 if args.rft_strict else 4)
+
     cfg = PatchGRPOConfig(
-        learning_rate=args.lr,
-        group_size=args.group_size,
+        base_model_id=resolved_model_id,
+        max_seq_length=resolved_max_seq_length,
+        learning_rate=resolved_lr,
+        max_new_tokens=resolved_max_new_tokens,
+        max_turns_per_candidate=resolved_max_turns,
+        group_size=resolved_group_size,
         gradient_accumulation_steps=args.grad_accum,
         save_every_n_steps=args.save_every,
         checkpoint_dir=args.checkpoint_dir,
@@ -2553,6 +2781,8 @@ if __name__ == "__main__":
         positive_advantages_only=(not args.allow_negative_advantages),
         positive_advantages_only_offline=(not args.allow_negative_offline and not args.allow_negative_advantages),
         interleave_repos=(not args.no_interleave_repos),
+        enable_thinking=(not args.no_thinking),
+        strict_rft=args.rft_strict,
         max_kl_threshold=args.max_kl_threshold,
     )
     if args.smoke_test_gpu:
@@ -2565,7 +2795,7 @@ if __name__ == "__main__":
             args.trajectories_dir,
             args.tasks_jsonl,
             args.output_dir,
-            epochs=args.epochs,
+            epochs=resolved_epochs,
         )
     else:
         task_ids_list = [x.strip() for x in args.task_ids.split(",") if x.strip()] if args.task_ids else None
